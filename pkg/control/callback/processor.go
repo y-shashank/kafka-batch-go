@@ -85,13 +85,16 @@ func (p *Processor) Process(ctx context.Context, raw []byte) (Outcome, error) {
 	// Idempotency guard (M1): the partition consumer commits a whole poll batch
 	// atomically, so a later record's transient error — or a rebalance/restart —
 	// redelivers the entire batch. Preclaimed callbacks skip ClaimCallback, so
-	// without this guard an already-invoked callback would fire again. Claim the
-	// per-kind invoke marker exactly once; a loser (already invoked) skips.
+	// without this guard an already-invoked callback would fire again. Check the
+	// per-kind invoke marker BEFORE invoking and record it only AFTER a successful
+	// invoke: a crash before the invoke then re-delivers (at-least-once, the
+	// system's contract) instead of being silently skipped and lost. The residual
+	// is a rare double-fire on truly concurrent redelivery (rebalance overlap),
+	// which idempotent handlers already tolerate.
 	if p.Store != nil {
-		won, err := p.Store.MarkCallbackInvoked(ctx, cb.BatchID, claimKind(cb.Outcome))
-		if err != nil {
-			log.Printf("[kbatch-daemon] callback invoke-guard batch_id=%s: %v", cb.BatchID, err)
-		} else if !won {
+		if done, err := p.Store.CallbackInvoked(ctx, cb.BatchID, claimKind(cb.Outcome)); err != nil {
+			log.Printf("[kbatch-daemon] callback invoke-guard read batch_id=%s: %v", cb.BatchID, err)
+		} else if done {
 			return out, nil // already invoked by a prior (redelivered) attempt
 		}
 	}
@@ -114,6 +117,13 @@ func (p *Processor) Process(ctx context.Context, raw []byte) (Outcome, error) {
 			instrument.DLTPublished("", cb.BatchID, "callback_error", "callbacks")
 		}
 		return out, nil
+	}
+	// Record the invoke marker only after a successful invoke (see the guard
+	// above) so redelivery after a crash re-invokes rather than dropping it.
+	if p.Store != nil {
+		if err := p.Store.MarkCallbackInvoked(ctx, cb.BatchID, claimKind(cb.Outcome)); err != nil {
+			log.Printf("[kbatch-daemon] callback invoke-mark batch_id=%s: %v", cb.BatchID, err)
+		}
 	}
 	method := callbackMethod(cb)
 	class := callbackClass(cb, method)

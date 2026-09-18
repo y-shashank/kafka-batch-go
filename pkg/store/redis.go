@@ -277,26 +277,42 @@ func (s *RedisStore) ClaimCallback(ctx context.Context, batchID, nodeID string, 
 	return res == 1, err
 }
 
-// MarkCallbackInvoked claims the right to invoke a batch callback of the given
-// kind ("success" or "complete") exactly once. Returns true only for the first
-// caller — used to make callback invocation idempotent so a whole-batch
-// redelivery (or a preclaimed callback that skips ClaimCallback) cannot re-fire
-// an already-run callback. A nil/unconfigured store or Redis error returns true
-// (fail-open: prefer at-least-once invocation over silently dropping a callback).
-func (s *RedisStore) MarkCallbackInvoked(ctx context.Context, batchID, kind string) (bool, error) {
-	if s == nil || s.client == nil || batchID == "" {
-		return true, nil
-	}
-	field := "complete_callback_invoked_at"
+func callbackInvokedField(kind string) string {
 	if kind == "success" {
-		field = "success_callback_invoked_at"
+		return "success_callback_invoked_at"
+	}
+	return "complete_callback_invoked_at"
+}
+
+// CallbackInvoked reports whether a callback of the given kind ("success" or
+// "complete") has already been invoked for this batch. Used to make callback
+// invocation idempotent across redelivery: the caller reads this BEFORE invoking
+// and records via MarkCallbackInvoked only AFTER a successful invoke, so a crash
+// before the invoke re-delivers (at-least-once) rather than silently skipping.
+func (s *RedisStore) CallbackInvoked(ctx context.Context, batchID, kind string) (bool, error) {
+	if s == nil || s.client == nil || batchID == "" {
+		return false, nil
+	}
+	v, err := s.client.HGet(ctx, batchKey(batchID), callbackInvokedField(kind)).Result()
+	if err == redis.Nil {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return v != "", nil
+}
+
+// MarkCallbackInvoked records that a batch callback of the given kind was
+// invoked. Call AFTER a successful invoke (paired with CallbackInvoked). The
+// write is EXISTS-guarded so it cannot revive an expired batch hash.
+func (s *RedisStore) MarkCallbackInvoked(ctx context.Context, batchID, kind string) error {
+	if s == nil || s.client == nil || batchID == "" {
+		return nil
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	res, err := invokeCallbackScript.Run(ctx, s.client, []string{batchKey(batchID)}, field, now).Int()
-	if err != nil {
-		return true, err
-	}
-	return res == 1, nil
+	_, err := invokeCallbackScript.Run(ctx, s.client, []string{batchKey(batchID)}, callbackInvokedField(kind), now).Result()
+	return err
 }
 
 // RecordCallbackRunner writes callback_dispatched_by for the UI "Callback ran on"

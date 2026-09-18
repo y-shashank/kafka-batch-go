@@ -123,9 +123,23 @@ func (r *Reader) Read(ctx context.Context, byPartition map[int32][]int64) (ReadR
 	// lettered. Ruby bounds per-partition span (max_offset + SCAN_SLACK) with no
 	// global count cap; match that. The 5s deadline caps worst-case scan time.
 	deadline := time.Now().Add(5 * time.Second)
+	// Bind the poll itself to the deadline: PollFetches blocks until a record is
+	// available, so a genuinely-unreachable wanted offset (compaction/gap) on an
+	// otherwise-idle partition tail would never trigger the overshoot-abandon
+	// below and would block past the between-poll deadline check until shutdown,
+	// stalling the whole poller. With a deadline ctx it returns and we exit,
+	// leaving still-wanted offsets to surface upstream as read-misses.
+	pollCtx, cancelPoll := context.WithDeadline(ctx, deadline)
+	defer cancelPoll()
 	const scanSlack = 1000
-	for time.Now().Before(deadline) && remaining > 0 {
-		fetches := readCl.PollFetches(ctx)
+	for remaining > 0 {
+		if pollCtx.Err() != nil {
+			break // deadline reached (or parent cancelled)
+		}
+		fetches := readCl.PollFetches(pollCtx)
+		if pollCtx.Err() != nil {
+			break // deadline/cancel surfaced as a fetch error — not a broker fault
+		}
 		if errs := fetches.Errors(); len(errs) > 0 {
 			return out, fmt.Errorf("poll scheduled topic: %v", errs[0].Err)
 		}

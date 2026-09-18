@@ -361,6 +361,11 @@ func (s *Store) RenewMany(ctx context.Context, consumerID string, entries []Rene
 	if ttl <= 0 {
 		ttl = defaultLeaseTTL
 	}
+	// Floor the renewed lease the same as Claim: a renew on a short caller cadence
+	// must not reset the payload lease below hbTTL+grace+reclaim, or a subsequent
+	// crash loses the in-flight job (payload expires before reclaim acts). Uses
+	// default hb/grace; the daemon already renews with a floored ttl (no-op there).
+	ttl = floorLeaseTTL(ttl, defaultHeartbeatTTL, DefaultOrphanGrace)
 	pipe := s.client.Pipeline()
 	cmds := make([]*redis.Cmd, len(entries))
 	for i, e := range entries {
@@ -423,6 +428,9 @@ func (s *Store) Renew(ctx context.Context, jobID, consumerID, fence string, ttl 
 	if ttl <= 0 {
 		ttl = defaultLeaseTTL
 	}
+	// Same lease floor as Claim/RenewMany (see floorLeaseTTL): a short renew ttl
+	// must not reintroduce the TTL inversion that loses a crashed consumer's job.
+	ttl = floorLeaseTTL(ttl, defaultHeartbeatTTL, DefaultOrphanGrace)
 	n, err := renewScript.Run(ctx, s.client,
 		[]string{jobKey(jobID)},
 		consumerID, fence, int(ttl.Seconds()),

@@ -242,3 +242,65 @@ func TestPreclaimedCallbackInvokedOnceAcrossRedelivery(t *testing.T) {
 		t.Fatalf("preclaimed callback invoked %d times, want 1", len(inv.calls))
 	}
 }
+
+// failingThenOKInvoker fails the first n invokes, then succeeds.
+type failingThenOKInvoker struct {
+	failN int
+	calls int
+}
+
+func (f *failingThenOKInvoker) Invoke(_ context.Context, _ protocol.CallbackMessage) error {
+	f.calls++
+	if f.calls <= f.failN {
+		return fmt.Errorf("transient invoke failure")
+	}
+	return nil
+}
+
+// M1 mark-after: a FAILED invoke must NOT set the invoke marker, so a later
+// (redelivered) attempt re-invokes instead of being skipped — preserving the
+// system's at-least-once contract (no callback loss).
+func TestCallbackFailedInvokeIsNotMarkedThenReinvokes(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	st := store.NewRedisStore(rdb, time.Hour)
+
+	batchID := "cb-flaky"
+	now := time.Now().UTC().Format(time.RFC3339)
+	mr.HSet("kafka_batch:b:"+batchID,
+		"id", batchID, "status", "success", "total_jobs", "1",
+		"completed_count", "1", "failed_count", "0", "locked_at", now,
+		"complete_callback_dispatched_at", now, "success_callback_dispatched_at", now,
+	)
+
+	inv := &failingThenOKInvoker{failN: 1}
+	p := &Processor{Store: st, Invoker: inv, DLT: &spyDLT{}, NodeID: "n1"}
+	raw, _ := json.Marshal(protocol.CallbackMessage{
+		BatchID: batchID, Outcome: "success", Preclaimed: true, TotalJobs: 1, CompletedCount: 1,
+	})
+
+	// First delivery: invoke fails → DLT'd, marker must remain UNSET.
+	if _, err := p.Process(context.Background(), raw); err != nil {
+		t.Fatal(err)
+	}
+	if done, _ := st.CallbackInvoked(context.Background(), batchID, "success"); done {
+		t.Fatal("marker must not be set after a failed invoke (would drop the retry)")
+	}
+	// Redelivery: invoke now succeeds → must actually re-invoke and then mark.
+	if _, err := p.Process(context.Background(), raw); err != nil {
+		t.Fatal(err)
+	}
+	if inv.calls != 2 {
+		t.Fatalf("expected re-invoke after failure, calls=%d", inv.calls)
+	}
+	if done, _ := st.CallbackInvoked(context.Background(), batchID, "success"); !done {
+		t.Fatal("marker should be set after a successful invoke")
+	}
+	// Further redeliveries are now idempotent (no third invoke).
+	if _, err := p.Process(context.Background(), raw); err != nil {
+		t.Fatal(err)
+	}
+	if inv.calls != 2 {
+		t.Fatalf("callback invoked again after success, calls=%d", inv.calls)
+	}
+}
